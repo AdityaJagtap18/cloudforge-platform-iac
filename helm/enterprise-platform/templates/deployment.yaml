@@ -1,0 +1,44 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-app
+  labels:
+    app.kubernetes.io/name: enterprise-platform
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app: {{ .Release.Name }}
+      annotations:
+        vault.hashicorp.com/agent-inject: "{{ .Values.vault.injector.enabled }}"
+        vault.hashicorp.com/role: "{{ .Values.vault.injector.role }}"
+        vault.hashicorp.com/agent-inject-secret-db-creds.txt: "{{ .Values.vault.injector.secretPath }}"
+        prometheus.io/scrape: "{{ .Values.prometheus.metrics.enabled }}"
+        prometheus.io/path: "{{ .Values.prometheus.metrics.path }}"
+        prometheus.io/port: "{{ .Values.prometheus.metrics.port }}"
+    spec:
+      containers:
+        - name: app
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - containerPort: {{ .Values.service.targetPort }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ .Values.service.targetPort }}
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: {{ .Values.service.targetPort }}
+            initialDelaySeconds: 5
+            periodSeconds: 5

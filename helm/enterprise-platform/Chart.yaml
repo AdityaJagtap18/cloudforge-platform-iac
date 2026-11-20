@@ -1,0 +1,15 @@
+apiVersion: v2
+name: enterprise-platform
+description: Production-grade Helm chart for microservices, HashiCorp Vault Agent Injector sidecars, and Prometheus metrics scraping.
+type: application
+version: 1.2.0
+appVersion: "2.4.0"
+maintainers:
+  - name: CloudForge SRE Team
+    email: platform-eng@enterprise.internal
+keywords:
+  - platform
+  - kubernetes
+  - vault
+  - prometheus
+  - hpa

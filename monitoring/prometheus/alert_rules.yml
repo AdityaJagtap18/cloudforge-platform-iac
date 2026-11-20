@@ -1,0 +1,26 @@
+groups:
+  - name: cloudforge-platform-alerts
+    rules:
+      - alert: ServiceLatencyHigh
+        expr: histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket[5m])) by (le)) > 0.45
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "p99 HTTP latency > 450ms"
+
+      - alert: NodeOOMRisk
+        expr: node_memory_utilization_ratio > 0.88
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Node memory pressure exceeds 88%"
+
+      - alert: VaultLeaseNearExpiry
+        expr: vault_active_lease_ttl_seconds < 45
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Dynamic database secret lease expires in <45s"

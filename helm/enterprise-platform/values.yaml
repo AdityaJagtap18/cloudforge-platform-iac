@@ -1,0 +1,44 @@
+# Default values for enterprise-platform
+replicaCount: 3
+
+image:
+  repository: cloudforge/core-api
+  pullPolicy: IfNotPresent
+  tag: "v2.4.0"
+
+service:
+  type: ClusterIP
+  port: 8080
+  targetPort: 8080
+
+autoscaling:
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 15
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
+
+resources:
+  limits:
+    cpu: 1000m
+    memory: 1024Mi
+  requests:
+    cpu: 250m
+    memory: 256Mi
+
+vault:
+  injector:
+    enabled: true
+    role: "platform-app-role"
+    secretPath: "secret/data/database/credentials"
+    agentConfigMap: "vault-agent-config"
+
+prometheus:
+  metrics:
+    enabled: true
+    path: /metrics
+    port: 8080
+    scrapeInterval: 15s
+
+nodeAffinity:
+  enabled: false

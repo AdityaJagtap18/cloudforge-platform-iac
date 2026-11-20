@@ -1,0 +1,36 @@
+# Production overrides for enterprise-platform
+replicaCount: 6
+
+resources:
+  limits:
+    cpu: 2000m
+    memory: 4096Mi
+  requests:
+    cpu: 500m
+    memory: 1024Mi
+
+autoscaling:
+  enabled: true
+  minReplicas: 6
+  maxReplicas: 30
+  targetCPUUtilizationPercentage: 65
+  targetMemoryUtilizationPercentage: 75
+
+vault:
+  injector:
+    enabled: true
+    role: "platform-prod-role"
+    secretPath: "secret/data/production/database"
+    vaultAddress: "https://vault.internal.enterprise:8200"
+
+nodeAffinity:
+  enabled: true
+  requiredDuringSchedulingIgnoredDuringExecution:
+    nodeSelectorTerms:
+      - matchExpressions:
+          - key: topology.kubernetes.io/zone
+            operator: In
+            values:
+              - us-east-1a
+              - us-east-1b
+              - us-east-1c

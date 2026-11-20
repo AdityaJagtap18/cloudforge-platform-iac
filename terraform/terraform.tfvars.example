@@ -1,0 +1,12 @@
+# Example Terraform Variables File
+environment                = "local"
+cluster_name               = "cloudforge-dev"
+node_count                 = 3
+instance_type              = "m6i.xlarge"
+enable_autoscaler          = true
+vault_address              = "http://127.0.0.1:8200"
+vault_token                = "root"
+vault_default_lease_ttl    = "300s"
+vault_max_lease_ttl        = "24h"
+prometheus_scrape_interval = "15s"
+metrics_retention_days     = 30

@@ -1,0 +1,40 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ .Release.Name }}-alert-rules
+  labels:
+    role: alert-rules
+    app: {{ .Release.Name }}
+spec:
+  groups:
+    - name: cloudforge.platform.rules
+      rules:
+        - alert: PodHighCPUUtilization
+          expr: sum(rate(container_cpu_usage_seconds_total{container="app"}[5m])) by (pod) > 0.85
+          for: 2m
+          labels:
+            severity: warning
+            tier: platform
+          annotations:
+            summary: "Pod {{ $labels.pod }} CPU usage exceeded 85%"
+            description: "HPA scaling triggered. Ensure cluster node pool has capacity."
+
+        - alert: VaultDynamicSecretLeaseExpiring
+          expr: vault_secret_lease_duration_seconds < 60
+          for: 1m
+          labels:
+            severity: critical
+            tier: security
+          annotations:
+            summary: "Vault dynamic secret lease expiring in <60 seconds"
+            description: "Automated renewal lease failed or approaching max TTL limit."
+
+        - alert: NodeMemoryPressureCritical
+          expr: (node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes) / node_memory_MemTotal_bytes > 0.90
+          for: 1m
+          labels:
+            severity: critical
+            tier: infrastructure
+          annotations:
+            summary: "Node {{ $labels.instance }} memory usage above 90%"
+            description: "Risk of OOMKill events and pod evictions."
