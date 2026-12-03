@@ -8,3 +8,5 @@ hvac>=1.2.0
 kubernetes>=28.1.0
 prometheus-client>=0.19.0
 requests>=2.31.0
+cryptography>=41.0.0
+python-dotenv>=1.0.0

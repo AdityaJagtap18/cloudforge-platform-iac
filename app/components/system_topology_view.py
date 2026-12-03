@@ -1,62 +1,155 @@
-"""
-PRJ-08: CloudForge-IaC - Enterprise System Design Topology & Chaos Component
-Visualizes the multi-tier HA architecture, multi-AZ distribution, and executes chaos failovers.
-"""
+"""Redesigned System Design Topology and Chaos Engineering Pages for CloudForge-IaC."""
 
-import streamlit as st
 import pandas as pd
-from src.core.system_designer import EnterprisePlatformSystemDesigner
+import streamlit as st
+
+from app.ui.components import (
+    confirm_destructive_dialog,
+    render_empty_state,
+    render_error_banner,
+    render_kpi_row,
+    render_page_header,
+    render_provenance_bar,
+    set_flash,
+)
+from src.services.platform_service import CloudForgePlatformService
+from src.utils.errors import CloudForgeError
 
 
-def render_system_topology_view(designer: EnterprisePlatformSystemDesigner):
-    st.subheader("🏛️ Enterprise System Design & Chaos Resilience")
-    st.markdown(
-        "Demonstrates high-availability architectural design across 3 Availability Zones (AZ-A, AZ-B, AZ-C), "
-        "synchronous database replication ($RPO=0$), and automated disaster recovery."
+def render_system_design_page(
+    service: CloudForgePlatformService,
+    session_token: str,
+    environment: str,
+) -> None:
+    render_page_header(
+        "System Design & Multi-AZ Topology",
+        "Inspect multi-tier high-availability architecture, availability zone distribution, zero-trust security boundaries, and live tier health.",
     )
 
-    spec = designer.get_topology_specification()
+    try:
+        topo_env = service.get_topology_health(session_token, environment)
+    except CloudForgeError as exc:
+        render_error_banner(exc)
+        return
 
-    st.markdown("#### High-Availability Tier Architecture")
+    topo = topo_env["data"]
+    spec = topo["spec"]
+    tiers_health = topo["tiers_health"]
+
+    render_provenance_bar(topo_env, extra_note=f"Region: {spec['region']} · Zones: {', '.join(spec['availability_zones'])}")
+
+    render_kpi_row([
+        {"label": "Target Region", "value": spec["region"], "subtext": f"{len(spec['availability_zones'])} Availability Zones"},
+        {"label": "Control Plane", "value": tiers_health["control_plane"], "subtext": "Kubernetes EKS / Kind", "provenance": topo_env["provenance"]},
+        {"label": "Secrets Engine", "value": tiers_health["secrets_engine"], "subtext": "HashiCorp Vault HA"},
+        {"label": "Observability Tier", "value": tiers_health["observability_tier"], "subtext": "Prometheus & Grafana"},
+        {"label": "Database Tier", "value": tiers_health["database_tier"], "subtext": "Synchronous Replication (RPO=0)"},
+    ])
+
+    st.markdown("#### Architecture Tier Matrix & Live Health")
     tiers = []
-    for tier_name, tier_info in spec["architecture_tiers"].items():
+    for tier_key, info in spec["architecture_tiers"].items():
         tiers.append({
-            "Tier": tier_name.replace("_", " ").title(),
-            "Component": tier_info["component"],
-            "Resilience Design": tier_info.get("distribution") or tier_info.get("redundancy") or tier_info.get("nodes") or tier_info.get("replication"),
-            "SLA / Metric": tier_info.get("sla") or tier_info.get("failover_sla") or f"RTO: {tier_info.get('rto_seconds', 0)}s, RPO: {tier_info.get('rpo_seconds', 0)}s" or tier_info.get("scrape_cadence")
+            "Tier": tier_key.replace("_", " ").title(),
+            "Component": info["component"],
+            "Resilience Design": info.get("distribution") or info.get("redundancy") or info.get("nodes") or info.get("replication") or info.get("storage"),
+            "Target SLA": info.get("sla") or info.get("failover_sla") or f"RTO {info.get('rto_seconds', 0)}s / RPO {info.get('rpo_seconds', 0)}s" if "rpo_seconds" in info else info.get("scrape_cadence", "-"),
+            "Live Status": tiers_health.get(tier_key, "UNKNOWN"),
         })
-    st.dataframe(pd.DataFrame(tiers), use_container_width=True)
+    st.dataframe(pd.DataFrame(tiers), width="stretch", hide_index=True)
 
-    st.markdown("---")
-    st.markdown("#### Chaos Engineering & Disaster Recovery Simulator")
-    st.markdown("Inject real-world infrastructure failures to measure actual Recovery Time Objectives (RTO).")
+    st.markdown("#### Zero-Trust Security Boundaries")
+    sec_rows = [{"Control": b, "Scope": "Platform-Wide"} for b in spec["security_boundaries"]]
+    st.dataframe(pd.DataFrame(sec_rows), width="stretch", hide_index=True)
 
-    scenario = st.selectbox(
-        "Select Chaos Scenario",
-        [
-            ("Availability Zone Outage (Complete loss of AZ-C)", "az_outage"),
-            ("HashiCorp Vault Active Leader Crash (SIGKILL leader)", "vault_leader_crash"),
-            ("Worker Node OOM Exhaustion (98% memory spike)", "node_oom_kill")
-        ],
-        format_func=lambda x: x[0]
+
+def render_chaos_engineering_page(
+    service: CloudForgePlatformService,
+    session_token: str,
+    environment: str,
+    perms: frozenset,
+) -> None:
+    render_page_header(
+        "Chaos Engineering & Disaster Recovery",
+        "Execute allowlist-validated fault injection experiments, measure Recovery Time Objectives (RTO), and verify durable delta cleanup.",
     )
 
-    if st.button("💥 Execute Chaos Injection Test", key="btn_chaos_inject"):
-        with st.spinner("Injecting fault and observing control plane recovery..."):
-            chaos_res = designer.simulate_chaos_scenario(scenario[1])
+    try:
+        hist_env = service.list_chaos_experiments(session_token)
+    except CloudForgeError as exc:
+        render_error_banner(exc)
+        return
 
-            st.warning(f"⚠️ Injected Fault: {chaos_res['injected_fault']}")
-            st.info(f"🔄 Failover Protocol: {chaos_res['failover_mechanism']}")
+    exps = hist_env["data"]["experiments"]
+    render_provenance_bar(hist_env, extra_note="Allowlisted Environments: local, staging (production blocked)")
 
-            c1, c2, c3 = st.columns(3)
-            with c1:
-                st.metric("Recovery Status", chaos_res["status"])
-            with c2:
-                rec_time = chaos_res.get("recovery_time_seconds") or chaos_res.get("election_time_seconds") or chaos_res.get("pod_reschedule_latency_seconds", 0)
-                st.metric("Measured Recovery Time (RTO)", f"{rec_time}s")
-            with c3:
-                rpo = chaos_res.get("rpo_achieved", "0 (Zero Data Loss)")
-                st.metric("RPO Achieved", rpo)
+    if exps:
+        latest = exps[0]
+        render_kpi_row([
+            {"label": "Total Experiments", "value": str(len(exps)), "subtext": "Persisted runs"},
+            {"label": "Latest Scenario", "value": latest["scenario_type"], "subtext": f"Env: {latest['environment']}"},
+            {"label": "Measured RTO", "value": f"{latest['measured_rto_seconds']}s", "subtext": "Target: < 30.0s", "provenance": latest["provenance"]},
+            {"label": "Cleanup Verified", "value": "YES" if latest["cleanup_verified"] else "NO", "subtext": f"Outcome: {latest['status']}"},
+        ])
 
-            st.success("🏆 Failover succeeded within SLA limits with zero data corruption.")
+    c_cfg, c_hist = st.columns([1.0, 1.5], gap="medium")
+
+    with c_cfg:
+        st.markdown("#### Experiment Configuration")
+        if environment == "production":
+            st.error("Chaos experiments are blocked in 'production' by environment allowlist policy.")
+        scenario = st.selectbox(
+            "Fault Injection Scenario",
+            [
+                ("Availability Zone Outage (AZ-C isolation)", "az_outage"),
+                ("HashiCorp Vault Active Leader Crash (SIGKILL)", "vault_leader_crash"),
+                ("Worker Node OOM Exhaustion (98% memory spike)", "node_oom_kill"),
+            ],
+            format_func=lambda x: x[0],
+            key="chaos_scenario_sel",
+        )
+        can_chaos = ("chaos:execute" in perms) and (environment != "production")
+        if st.button(
+            "Configure & Execute Chaos Test",
+            type="primary",
+            icon=":material/bolt:",
+            disabled=not can_chaos,
+            width="stretch",
+            key="btn_chaos_open_dlg",
+        ):
+            def _do_chaos() -> None:
+                res = service.run_chaos_experiment(session_token, environment=environment, scenario_type=scenario[1], confirm=True)
+                d = res["data"]
+                lvl = "success" if d["status"] == "SLA_MET" else "error"
+                set_flash(
+                    f"Chaos '{d['scenario_type']}' finished: {d['status']} (RTO {d['measured_rto_seconds']}s, RPO {d['rpo_records_lost']}, {res['provenance']}).",
+                    level=lvl,
+                )
+
+            confirm_destructive_dialog(
+                f"Execute Chaos Experiment ({scenario[1]})",
+                f"Injects fault into '{environment}'. Pre-experiment state snapshot and delta-only cleanup will run automatically.",
+                require_typed_text=None,
+                on_confirm=_do_chaos,
+            )
+
+    with c_hist:
+        st.markdown("#### Experiment Execution History")
+        if exps:
+            df = pd.DataFrame([
+                {
+                    "Executed At": e["executed_at"],
+                    "Env": e["environment"],
+                    "Scenario": e["scenario_type"],
+                    "RTO (s)": e["measured_rto_seconds"],
+                    "RPO": e["rpo_records_lost"],
+                    "Status": e["status"],
+                    "Cleanup": "Verified" if e["cleanup_verified"] else "Pending",
+                    "Provenance": e["provenance"],
+                    "Actor": e.get("actor") or "-",
+                }
+                for e in exps
+            ])
+            st.dataframe(df, width="stretch", hide_index=True)
+        else:
+            render_empty_state("No Chaos Experiments", "Deploy infrastructure in 'local' or 'staging' and run an experiment to record RTO/RPO evidence.")

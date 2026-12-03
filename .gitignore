@@ -35,6 +35,12 @@ charts/
 .vscode/
 .idea/
 
+# Local Runtime State & Plans (Sensitive)
+data/
+*.db
+*.db-wal
+*.db-shm
+
 # OS
 .DS_Store
 Thumbs.db

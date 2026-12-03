@@ -5,27 +5,34 @@ automated revocation, and secret lifecycle auditing.
 """
 
 import base64
-import hashlib
-import hmac
-import os
+import binascii
+import re
 import secrets
 import time
 from typing import Dict, Any, List, Optional
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.exceptions import InvalidTag
 
 
 class VaultDynamicLeaseEngine:
     """
     HashiCorp Vault engine for ephemeral dynamic database credentials,
-    Transit cryptographic envelope encryption, and lease lifecycle enforcement.
+    Transit AES-256-GCM authenticated encryption, and lease lifecycle enforcement.
     """
 
-    def __init__(self, default_ttl_seconds: int = 300, max_ttl_seconds: int = 86400):
+    def __init__(
+        self,
+        default_ttl_seconds: int = 300,
+        max_ttl_seconds: int = 86400,
+        transit_keys: Optional[Dict[int, bytes]] = None,
+        active_key_version: int = 1,
+    ):
         self.default_ttl = default_ttl_seconds
         self.max_ttl = max_ttl_seconds
-        # In-memory store of active leases
         self.active_leases: Dict[str, Dict[str, Any]] = {}
-        # Symmetric key for Transit engine simulation (AES-256 equivalent)
-        self.transit_key = secrets.token_bytes(32)
+        self.transit_keys: Dict[int, bytes] = dict(transit_keys) if transit_keys else {1: secrets.token_bytes(32)}
+        self.active_key_version: int = active_key_version if active_key_version in self.transit_keys else max(self.transit_keys)
+        self.transit_key: bytes = self.transit_keys[self.active_key_version]
 
     def issue_dynamic_db_credentials(
         self, role_name: str = "readonly", ttl_seconds: Optional[int] = None
@@ -74,11 +81,13 @@ class VaultDynamicLeaseEngine:
         if lease_id not in self.active_leases:
             raise KeyError(f"Lease {lease_id} not found or already revoked.")
 
+        now = time.time()
         lease = self.active_leases[lease_id]
         if lease["revoked"]:
             raise ValueError(f"Cannot renew revoked lease {lease_id}.")
+        if lease["expires_at"] <= now:
+            raise ValueError(f"Cannot renew expired lease {lease_id}.")
 
-        now = time.time()
         new_ttl = min(lease["ttl_seconds"] + increment_seconds, self.max_ttl)
         lease["ttl_seconds"] = new_ttl
         lease["expires_at"] = now + new_ttl
@@ -115,43 +124,55 @@ class VaultDynamicLeaseEngine:
             del self.active_leases[lid]
         return len(expired_ids)
 
+    def rotate_transit_key(self) -> int:
+        """Rotate active Transit encryption key to next version while retaining prior versions."""
+        next_ver = max(self.transit_keys) + 1
+        self.transit_keys[next_ver] = secrets.token_bytes(32)
+        self.active_key_version = next_ver
+        self.transit_key = self.transit_keys[next_ver]
+        return next_ver
+
     def transit_encrypt(self, plaintext: str) -> str:
         """
-        Vault Transit Secret Engine: Encrypt plaintext with AES-GCM simulation.
-        Returns ciphertext prefixed with vault version: 'vault:v1:...'.
+        Vault Transit Secret Engine: Encrypt plaintext with AES-256-GCM.
+        Envelope: vault:v{ver}:{base64(nonce_12B || ciphertext_and_tag_16B)} with version AAD.
         """
-        iv = secrets.token_bytes(12)
-        # HMAC-SHA256 authenticated tag simulation
-        auth_tag = hmac.new(self.transit_key, iv + plaintext.encode(), hashlib.sha256).digest()[:16]
-        # XOR-stream payload encryption
-        keystream = hashlib.sha256(self.transit_key + iv).digest()
-        cipher_bytes = bytes([b ^ keystream[i % len(keystream)] for i, b in enumerate(plaintext.encode())])
-
-        packaged = iv + auth_tag + cipher_bytes
-        encoded = base64.b64encode(packaged).decode()
-        return f"vault:v1:{encoded}"
+        if not plaintext:
+            raise ValueError("Plaintext must not be empty.")
+        ver = self.active_key_version
+        dek = self.transit_keys[ver]
+        nonce = secrets.token_bytes(12)
+        aad = f"v{ver}".encode("utf-8")
+        ct_and_tag = AESGCM(dek).encrypt(nonce, plaintext.encode("utf-8"), aad)
+        encoded = base64.b64encode(nonce + ct_and_tag).decode("ascii")
+        return f"vault:v{ver}:{encoded}"
 
     def transit_decrypt(self, ciphertext: str) -> str:
-        """Vault Transit Secret Engine: Decrypt authenticated ciphertext."""
-        if not ciphertext.startswith("vault:v1:"):
-            raise ValueError("Invalid Vault ciphertext prefix")
+        """Vault Transit Secret Engine: Decrypt AES-256-GCM ciphertext across key versions."""
+        match = re.match(r"^vault:v(\d+):([A-Za-z0-9+/=]+)$", ciphertext or "")
+        if not match:
+            raise ValueError("Invalid Vault ciphertext format (expected vault:v<n>:<base64>).")
 
-        raw_b64 = ciphertext.split("vault:v1:")[1]
-        data = base64.b64decode(raw_b64)
-        iv = data[:12]
-        auth_tag = data[12:28]
-        cipher_bytes = data[28:]
+        ver = int(match.group(1))
+        if ver not in self.transit_keys:
+            raise ValueError(f"Unknown Transit key version v{ver}.")
 
-        keystream = hashlib.sha256(self.transit_key + iv).digest()
-        decrypted_bytes = bytes([b ^ keystream[i % len(keystream)] for i, b in enumerate(cipher_bytes)])
-        plaintext = decrypted_bytes.decode()
+        try:
+            data = base64.b64decode(match.group(2), validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("Invalid base64 ciphertext payload.") from exc
 
-        # Verify integrity
-        expected_tag = hmac.new(self.transit_key, iv + plaintext.encode(), hashlib.sha256).digest()[:16]
-        if not hmac.compare_digest(auth_tag, expected_tag):
-            raise ValueError("Transit authentication tag verification failed! Ciphertext corrupted.")
+        if len(data) < 29:  # 12B nonce + >=1B payload + 16B tag
+            raise ValueError("Ciphertext payload too short.")
 
-        return plaintext
+        nonce = data[:12]
+        ct_and_tag = data[12:]
+        aad = f"v{ver}".encode("utf-8")
+        try:
+            plaintext_bytes = AESGCM(self.transit_keys[ver]).decrypt(nonce, ct_and_tag, aad)
+            return plaintext_bytes.decode("utf-8")
+        except (InvalidTag, UnicodeDecodeError) as exc:
+            raise ValueError("Transit authentication tag verification failed! Ciphertext corrupted.") from exc
 
     def get_lease_metrics(self) -> Dict[str, Any]:
         """Summary of active and revoked secret leases."""

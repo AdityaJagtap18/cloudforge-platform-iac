@@ -1,52 +1,43 @@
 # Architecture Specification: CloudForge-IaC (PRJ-08)
 
 ## 1. System Overview
-CloudForge-IaC is an enterprise-grade cloud platform control plane engineered with **Terraform**, **Kubernetes**, **Helm**, **HashiCorp Vault**, and **Prometheus & Grafana**. It enforces automated, reproducible infrastructure provisioning with zero hardcoded credentials through dynamic short-lived leasing ($TTL \le 300\text{s}$) and multi-AZ fault tolerance ($RTO < 30\text{s}, RPO = 0$).
+CloudForge-IaC is an enterprise-grade cloud platform control plane orchestrating **Terraform**, **Kubernetes**, **Helm**, **HashiCorp Vault**, and **Prometheus & Grafana** on top of a transactional **SQLite WAL** persistence boundary and RBAC-enforced **Streamlit** UI.
+
+In **Phase 1**, the platform runtime was decomposed out of monolithic scripts into explicit backend services:
+- **`ConfigService` (`src/utils/config.py`)**: Typed configuration snapshot (`CloudForgeSettings`), `.env` loading via `python-dotenv`, startup production secret/TTL validation, structured logging (`configure_logging`), and secret masking (`mask_value`).
+- **`CloudForgeStore` (`src/services/persistence.py`)**: 21 application tables + `schema_migrations`, `transit_kek_rotations`, and `integration_health_cache` (migrations `v2.1.0` -> `v2.1.1` -> `v2.1.2`), hash-chained append-only `audit_events`, external `.transit_kek` AES-256-GCM envelope key wrapping + resumable KEK rotation, and fencing/PID-reuse-safe crash recovery.
+- **`JobService` (`src/services/job_service.py`)**: `ThreadPoolExecutor` async job execution, monotonic `fencing_token` atomic claims, `worker_start_time_ticks` (`/proc/<pid>/stat` PID-reuse guard), isolated PGID subprocess execution (`start_new_session=True`), `SIGTERM` -> 5s -> `SIGKILL` cancellation, retries with `parent_job_id`, and durable TF/Chaos crash compensation.
+- **`LeaseReaperWorker` (`src/services/reaper_worker.py`)**: Independent 15s background daemon sweeping expired Vault leases (`ACTIVE -> EXPIRED`), retrying `REVOCATION_PENDING` with exponential backoff (`MAX_REVOCATION_ATTEMPTS = 10` -> `REVOCATION_FAILED` + critical alert), and safely recovering abandoned dead-worker jobs without terminating healthy slow workers.
+- **`MetricsExporterServer` (`src/services/metrics_exporter.py`)**: Guarded WSGI `/metrics` exporter (default `:9101`) using an isolated `CollectorRegistry` and live SQLite WAL queries (`CloudForgeSQLiteCollector`), emitting ADR-010 platform metrics and Phase 1 job, worker heartbeat, integration availability, and app health metrics.
 
 ```mermaid
 flowchart TD
-    subgraph Infrastructure as Code Tier
-        A1[Terraform 1.8+ CLI] --> B1[Kubernetes Module\nNamespace & ResourceQuota]
-        A1 --> B2[Vault Secrets Engine Module\nKV-v2 & Transit Key]
-        A1 --> B3[Monitoring Module\nkube-prometheus-stack]
-    end
-
-    subgraph Kubernetes & Microservices Tier
-        B1 --> C1[Production Helm Chart\nenterprise-platform]
-        C1 --> C2[Microservice Deployments\n3-30 Pods]
-        C1 --> C3[Horizontal Pod Autoscaler\nTarget CPU 70%]
-        C1 --> C4[Vault Agent Injector\nSidecar Injection]
-    end
-
-    subgraph Security & Secrets Management
-        B2 --> D1[HashiCorp Vault Engine]
-        D1 --> D2[Dynamic DB Credential Leases\nTTL 300s Countdown]
-        D1 --> D3[Transit AES-256-GCM Envelope Encryption]
-        D1 --> D4[Automated Lease Revocation & Drop User]
-    end
-
-    subgraph Observability & Reliability
-        B3 --> E1[Prometheus Agent Scraper\n15s Cadence]
-        E1 --> E2[PromQL Alert Rules\nLatency / OOM / Lease Expiry]
-        E1 --> E3[Grafana SRE Overview Dashboard]
-        C2 --> E1
-        D1 --> E1
-    end
+    UI[Streamlit Control Plane<br/>app/streamlit_app.py] -->|session_token| Facade[CloudForgePlatformService<br/>src/services/platform_service.py]
+    Facade --> Auth[AuthService & UserAdminService<br/>src/services/auth_service.py]
+    Facade --> Cfg[ConfigService<br/>src/utils/config.py]
+    Facade --> Jobs[JobService<br/>src/services/job_service.py]
+    Facade --> Store[CloudForgeStore SQLite WAL<br/>src/services/persistence.py]
+    Reaper[LeaseReaperWorker 15s<br/>src/services/reaper_worker.py] --> Store
+    Jobs --> Store
+    Exporter[MetricsExporterServer :9101/metrics<br/>src/services/metrics_exporter.py] --> Store
+    Facade --> Probes[Genuine Integration Probes<br/>TF/Helm CLI, K8s SDK, hvac, HTTP]
 ```
 
-## 2. Core Technological Components
+## 2. Database Schema & Ordered Migrations (`CloudForgeStore`)
 
-| Component | Assigned Technology | Role & Architecture Implementation |
+| Migration Version | Description | Objects / Columns Added |
 |---|---|---|
-| **IaC Orchestration** | Terraform | Modular HCL manifests (`main.tf`, `variables.tf`, `outputs.tf`). Dual-target: local Kind dev testbed vs. production AWS EKS with S3 remote state backend and DynamoDB locking. |
-| **Container Platform** | Kubernetes + Helm | Production Helm chart (`enterprise-platform`) with values overrides, PodDisruptionBudgets, NetworkPolicies, and ResourceQuotas. |
-| **Autoscaling** | HPA (Horizontal Pod Autoscaler) | Proportional scaling: $\lceil \text{CurrentReplicas} \times \frac{\text{CurrentCPU}}{\text{TargetCPU}} \rceil$ with scale-up stabilization. |
-| **Secrets Engine** | HashiCorp Vault | Dynamic short-lived database credentials, Transit envelope encryption (`vault:v1:aes-gcm`), automated revocation. |
-| **Observability** | Prometheus + Grafana | Standard metrics exposition (`/metrics`), synthetic node/pod scrapes, PromQL alerts, Grafana dashboard JSON models. |
-| **Reliability** | System Design | Multi-AZ (3 Availability Zones) topology, Raft consensus HA, synchronous DB replication ($RPO=0$). |
-| **Presentation** | Streamlit | Operational control plane for IaC state, secret lifecycle, and chaos disaster simulation. |
+| `v2.1.0` | Baseline 21-table schema & immutable triggers | `schema_migrations`, RBAC tables, `terraform_*`, `kubernetes_clusters`, `helm_releases`, `vault_*`, `monitoring_alerts`, `metric_samples`, `background_jobs`, `operation_locks`, `chaos_experiments`, append-only `audit_events` |
+| `v2.1.1` | Job fencing, durations, PID-reuse guard & KEK rotation journal | `background_jobs.(fencing_token, queued_at, started_at, retry_count, recovery_attempts, worker_start_time_ticks)`, `operation_locks.(fencing_token, worker_start_time_ticks)`, table `transit_kek_rotations` |
+| `v2.1.2` | Reaper/job indexes & integration health snapshot cache | Table `integration_health_cache`, indexes `idx_jobs_status_lease`, `idx_leases_status_exp` |
 
-## 3. SLA & Performance Verification
-- **Terraform Apply SLA:** Measured at $< 1.0\text{s}$ locally, fulfilling the $< 300\text{s}$ ($<5$ minutes) production SLA.
-- **Vault Dynamic Secret Lease SLA:** Measured at $< 0.1\text{s}$, fulfilling the $< 10.0\text{s}$ enterprise SLA.
-- **Chaos DR Failover:** Availability Zone outage recovery in $< 10\text{s}$ with zero data loss ($RPO=0$).
+## 3. Core Technological Components
+
+| Component | Assigned Technology | Role & Current Mode |
+|---|---|---|
+| **IaC Orchestration** | Terraform | Local HCL parser & stateful plan/apply/drift engine (`terraform_engine.py`); `live` binary probe via `terraform version -json`. |
+| **Container Platform** | Kubernetes + Helm | Local Helm YAML merge/template renderer & `kubernetes` Python SDK (`CoreV1Api`) health probe / `AutoscalingV2Api` live HPA hook. |
+| **Secrets Engine** | HashiCorp Vault | Local AES-256-GCM Transit DEK/KEK encryption + dynamic lease lifecycle + `hvac` `/v1/sys/health` probe + live HTTP `/v1/sys/leases/revoke` with `REVOCATION_PENDING` reaper retries. |
+| **Observability** | Prometheus + Grafana | Real WSGI `/metrics` HTTP server (`:9101`), aligned `alert_rules.yml` & Helm `prometheus-rules.yaml`, HTTP `/api/health` & `/-/healthy` checks. |
+| **Reliability & Jobs** | `JobService` + `LeaseReaperWorker` | Atomic lock + fencing tokens, PGID subprocess termination, `/proc` starttime PID-reuse guard, durable TF/Chaos crash compensation. |
+| **Presentation** | Streamlit | Preserved enterprise UI wired to `ConfigService`, `JobService` Cancel/Retry, `get_hpa_status`, `/metrics` exporter control, and Grafana/alert rule panels. |

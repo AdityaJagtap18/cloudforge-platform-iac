@@ -20,21 +20,21 @@ spec:
             description: "HPA scaling triggered. Ensure cluster node pool has capacity."
 
         - alert: VaultDynamicSecretLeaseExpiring
-          expr: vault_secret_lease_duration_seconds < 60
+          expr: vault_active_lease_min_ttl_seconds < 45
           for: 1m
           labels:
             severity: critical
             tier: security
           annotations:
-            summary: "Vault dynamic secret lease expiring in <60 seconds"
+            summary: "Vault dynamic secret lease expiring in <45 seconds"
             description: "Automated renewal lease failed or approaching max TTL limit."
 
         - alert: NodeMemoryPressureCritical
-          expr: (node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes) / node_memory_MemTotal_bytes > 0.90
+          expr: (node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes) / node_memory_MemTotal_bytes > 0.88
           for: 1m
           labels:
             severity: critical
             tier: infrastructure
           annotations:
-            summary: "Node {{ $labels.instance }} memory usage above 90%"
+            summary: "Node {{ $labels.instance }} memory usage above 88%"
             description: "Risk of OOMKill events and pod evictions."

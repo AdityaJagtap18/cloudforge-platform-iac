@@ -22,16 +22,73 @@ class KubernetesHelmManager:
             helm_dir = os.path.join(curr_dir, "..", "..", "helm", "enterprise-platform")
         self.helm_dir = os.path.abspath(helm_dir)
 
-    def load_helm_values(self, environment: str = "local") -> Dict[str, Any]:
-        """Load default or environment-specific values.yaml."""
-        val_file = "values-production.yaml" if environment == "production" else "values.yaml"
-        val_path = os.path.join(self.helm_dir, val_file)
-        if not os.path.exists(val_path):
-            val_path = os.path.join(self.helm_dir, "values.yaml")
+    @staticmethod
+    def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+        merged = dict(base)
+        for k, v in (override or {}).items():
+            if isinstance(v, dict) and isinstance(merged.get(k), dict):
+                merged[k] = KubernetesHelmManager._deep_merge(merged[k], v)
+            else:
+                merged[k] = v
+        return merged
 
-        with open(val_path, "r", encoding="utf-8") as f:
-            values = yaml.safe_load(f)
-        return values
+    def load_helm_values(self, environment: str = "local") -> Dict[str, Any]:
+        """Load values.yaml and deep-merge environment-specific overrides."""
+        base_path = os.path.join(self.helm_dir, "values.yaml")
+        with open(base_path, "r", encoding="utf-8") as f:
+            base_values = yaml.safe_load(f) or {}
+
+        if environment and environment != "local":
+            override_path = os.path.join(self.helm_dir, f"values-{environment}.yaml")
+            if os.path.exists(override_path):
+                with open(override_path, "r", encoding="utf-8") as f:
+                    override_values = yaml.safe_load(f) or {}
+                return self._deep_merge(base_values, override_values)
+        return base_values
+
+    def render_templates_yaml(self, environment: str = "local", release_name: str = "cloudforge") -> Dict[str, str]:
+        """Render Helm chart templates with merged values for inspection."""
+        values = self.load_helm_values(environment=environment)
+        templates_dir = os.path.join(self.helm_dir, "templates")
+        rendered: Dict[str, str] = {}
+        if not os.path.exists(templates_dir):
+            return rendered
+
+        rep = values.get("replicaCount", 3)
+        img = f"{values.get('image', {}).get('repository', 'cloudforge/core-api')}:{values.get('image', {}).get('tag', 'v2.4.0')}"
+        svc = values.get("service", {})
+        hpa = values.get("autoscaling", {})
+        vault_inj = values.get("vault", {}).get("injector", {})
+        prom = values.get("prometheus", {}).get("metrics", {})
+
+        for fname in sorted(os.listdir(templates_dir)):
+            fpath = os.path.join(templates_dir, fname)
+            if not os.path.isfile(fpath):
+                continue
+            with open(fpath, "r", encoding="utf-8") as f:
+                raw = f.read()
+            text = (
+                raw.replace("{{ .Release.Name }}", release_name)
+                .replace("{{ .Values.replicaCount }}", str(rep))
+                .replace("{{ .Values.image.repository }}", str(values.get("image", {}).get("repository", "cloudforge/core-api")))
+                .replace("{{ .Values.image.tag }}", str(values.get("image", {}).get("tag", "v2.4.0")))
+                .replace("{{ .Values.image.pullPolicy }}", str(values.get("image", {}).get("pullPolicy", "IfNotPresent")))
+                .replace("{{ .Values.service.type }}", str(svc.get("type", "ClusterIP")))
+                .replace("{{ .Values.service.port }}", str(svc.get("port", 8080)))
+                .replace("{{ .Values.service.targetPort }}", str(svc.get("targetPort", 8080)))
+                .replace("{{ .Values.autoscaling.minReplicas }}", str(hpa.get("minReplicas", 3)))
+                .replace("{{ .Values.autoscaling.maxReplicas }}", str(hpa.get("maxReplicas", 15)))
+                .replace("{{ .Values.autoscaling.targetCPUUtilizationPercentage }}", str(hpa.get("targetCPUUtilizationPercentage", 70)))
+                .replace("{{ .Values.autoscaling.targetMemoryUtilizationPercentage }}", str(hpa.get("targetMemoryUtilizationPercentage", 80)))
+                .replace("{{ .Values.vault.injector.enabled }}", str(vault_inj.get("enabled", True)).lower())
+                .replace("{{ .Values.vault.injector.role }}", str(vault_inj.get("role", "platform-app-role")))
+                .replace("{{ .Values.vault.injector.secretPath }}", str(vault_inj.get("secretPath", "secret/data/database/credentials")))
+                .replace("{{ .Values.prometheus.metrics.enabled }}", str(prom.get("enabled", True)).lower())
+                .replace("{{ .Values.prometheus.metrics.path }}", str(prom.get("path", "/metrics")))
+                .replace("{{ .Values.prometheus.metrics.port }}", str(prom.get("port", 8080)))
+            )
+            rendered[fname] = text
+        return rendered
 
     def render_manifest_summary(self, environment: str = "local") -> Dict[str, Any]:
         """Summarize rendered Kubernetes resources for the platform release."""
